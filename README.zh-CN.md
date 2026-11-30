@@ -36,13 +36,12 @@ cargo test --locked -- --include-ignored
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc \
 AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
-cargo build --locked --release --target aarch64-unknown-linux-musl
+python3 tools/release.py local
 ```
 
-静态可执行文件位于 `target/aarch64-unknown-linux-musl/release/naos-core`。
+脚本会校验并静态链接指定版本的 Alpine musl，也可用 `--musl-apk PATH` 指定本地包。可执行文件位于 `target/aarch64-unknown-linux-musl/release/naos-core`，归档和 SBOM 位于 `target/dist/`。
 
 ## 发布
 

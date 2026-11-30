@@ -9,13 +9,43 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
 import tomllib
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-linux-musl"
 STEM = "naos-core-linux-arm64"
 LICENSES = "usr/share/licenses/naos-core"
 REPO = "https://github.com/mixtile-rockchip/naos-device-manager"
+ALPINE_BRANCH = "3.24"
+MUSL_VERSION = "1.2.6-r3"
+MUSL_APK = f"musl-dev-{MUSL_VERSION}.apk"
+MUSL_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE_BRANCH}/main/aarch64/{MUSL_APK}"
+MUSL_APK_SHA256 = "45afe0a9f78de3402b6b5d11f5153ed955bf59d59b45344d9c3fed9f4bbf2f66"
+MUSL_FILES = ("libc.a", "crt1.o", "Scrt1.o", "rcrt1.o", "crti.o", "crtn.o")
+TARGET_LIB = Path("lib/rustlib") / TARGET / "lib"
+
+# NVD vendor and target software for these crates. Each product name matches
+# its crates.io name. The target software distinguishes names such as "http".
+CARGO_CPE_VENDORS = {
+    "axum-core": ("axum-core_project", "rust"),
+    "bytes": ("tokio-rs", "rust"),
+    "futures-task": ("rust-lang", "rust"),
+    "generic-array": ("generic-array_project", "rust"),
+    "http": ("hyper", "rust"),
+    "hyper": ("hyper", "rust"),
+    "idna": ("servo", "rust"),
+    "mio": ("tokio", "rust"),
+    "once_cell": ("once_cell_project", "*"),
+    "rustls": ("rustls_project", "rust"),
+    "sha2": ("sha2_project", "rust"),
+    "smallvec": ("servo", "rust"),
+    "socket2": ("rust-lang", "rust"),
+    "tokio": ("tokio", "rust"),
+    "tokio-rustls": ("tokio", "rust"),
+    "untrusted": ("untrusted_project", "*"),
+}
 
 
 def output(*cmd):
@@ -43,14 +73,61 @@ def pkg(identifier, name, version, location, license_id="NOASSERTION"):
     return record
 
 
+def add_cpe(record, vendor, product, target_sw="*", *, upstream_version=None):
+    version = upstream_version or record.get("versionInfo", "")
+    if version == "NOASSERTION" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
+        return
+    cpe_version = version.replace("+", r"\+")
+    record.setdefault("externalRefs", []).append({
+        "referenceCategory": "SECURITY", "referenceType": "cpe23Type",
+        "referenceLocator": f"cpe:2.3:a:{vendor}:{product}:{cpe_version}:*:*:*:*:{target_sw}:*:*",
+    })
+
+
 def relation(source, kind, target):
     return {"spdxElementId": source, "relationshipType": kind, "relatedSpdxElement": target}
 
 
-def build():
-    cmd = ["cargo", "build", "--locked", "--release", "--bin", "naos-core", "--target", TARGET,
-           "--message-format=json-render-diagnostics"]
-    events = [json.loads(line) for line in output(*cmd).splitlines()]
+def prepare_musl(sysroot, overlay, apk_path):
+    if apk_path is None:
+        with urlopen(MUSL_URL, timeout=60) as response:
+            data = response.read()
+    else:
+        data = apk_path.read_bytes()
+    if sha(data) != MUSL_APK_SHA256:
+        raise ValueError(f"SHA256 mismatch for {MUSL_APK}")
+
+    # rust-lld takes both libc.a and the startup objects from the target
+    # sysroot. Share the installed Rust libraries and replace the musl files
+    # together in a private directory for this link.
+    lib = overlay / TARGET_LIB
+    native = lib / "self-contained"
+    native.mkdir(parents=True)
+    for entry in (sysroot / TARGET_LIB).iterdir():
+        if entry.name != "self-contained":
+            (lib / entry.name).symlink_to(entry)
+    for entry in (sysroot / TARGET_LIB / "self-contained").iterdir():
+        if entry.name not in MUSL_FILES:
+            (native / entry.name).symlink_to(entry)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz", ignore_zeros=True) as apk:
+        for name in MUSL_FILES:
+            (native / name).write_bytes(apk.extractfile("usr/lib/" + name).read())
+    return native
+
+
+def build(sysroot, apk_path):
+    with tempfile.TemporaryDirectory(prefix="naos-core-musl-") as directory:
+        overlay = Path(directory)
+        native = prepare_musl(sysroot, overlay, apk_path)
+        link_map = overlay / "naos-core.map"
+        cmd = ["cargo", "rustc", "--locked", "--release", "--bin", "naos-core", "--target", TARGET,
+               "--message-format=json-render-diagnostics", "--", "--sysroot", str(overlay),
+               "-C", "linker=rust-lld", "-C", f"link-arg=-Map={link_map}"]
+        events = [json.loads(line) for line in output(*cmd).splitlines()]
+        libc = native / "libc.a"
+        if f"{libc}(" not in link_map.read_text():
+            raise ValueError("The ARM64 link map contains no objects from the pinned Alpine libc.a")
+        libc_hash = sha(libc.read_bytes())
     artifacts = [e for e in events if e["reason"] == "compiler-artifact"]
     binary, = [Path(a["executable"]) for a in artifacts if a.get("executable") and a["target"]["name"] == "naos-core"]
     headers = output("readelf", "-hldW", binary)
@@ -67,19 +144,20 @@ def build():
             crates.add(manifest)
     if not crates:
         raise ValueError("Cargo reported no target libraries")
-    return binary, crates
+    return binary, crates, libc_hash
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("--output", type=Path, default=ROOT / "target/dist")
+    parser.add_argument("--musl-apk", type=Path, help=f"use a local copy of {MUSL_APK}")
     args = parser.parse_args()
-    binary, manifests = build()
+    sysroot = Path(output("rustc", "--print", "sysroot"))
+    binary, manifests, libc_hash = build(sysroot, args.musl_apk)
     revision = output("git", "rev-parse", "HEAD")
     epoch = int(output("git", "show", "-s", "--format=%ct", "HEAD"))
     rust = output("rustc", "--version")
-    sysroot = Path(output("rustc", "--print", "sysroot"))
     lock = (ROOT / "Cargo.lock").read_bytes()
     locked = {(p["name"], p["version"]): p["checksum"] for p in tomllib.loads(lock.decode())["package"] if "checksum" in p}
     exe = "usr/bin/naos-core"
@@ -104,6 +182,9 @@ def main():
         record["checksums"] = [checksum("SHA256", archive_hash)]
         record["externalRefs"] = [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
                                    "referenceLocator": f"pkg:cargo/{name}@{version}"}]
+        if name in CARGO_CPE_VENDORS:
+            vendor, target_sw = CARGO_CPE_VENDORS[name]
+            add_cpe(record, vendor, name, target_sw)
         packages.append(record)
         relations.append(relation(app, "STATIC_LINK", identifier))
         directory = manifest.parent
@@ -123,20 +204,24 @@ def main():
     payload[f"{LICENSES}/rust/COPYRIGHT-library.html"] = ((docs / "COPYRIGHT-library.html").read_bytes(), 0o644)
     for f in sorted((docs / "licenses").glob("*.txt")):
         payload[f"{LICENSES}/rust/{f.name}"] = (f.read_bytes(), 0o644)
-    native = sysroot / "lib/rustlib" / TARGET / "lib/self-contained"
-    for name, archive in (("musl libc", "libc.a"), ("LLVM libunwind", "libunwind.a")):
-        identifier = "SPDXRef-" + archive.split(".")[0]
-        version = None
-        if archive == "libc.a":
-            versions = set(re.findall(r"^1\.\d+\.\d+$", output("strings", native / archive), re.MULTILINE))
-            if len(versions) == 1:
-                version = versions.pop()
-        item = pkg(identifier, name, version, std["downloadLocation"])
-        item["packageFileName"] = archive
-        item["sourceInfo"] = f"{archive} from the Rust {rust_version} {TARGET} standard library distribution"
-        item["checksums"] = [checksum("SHA256", sha((native / archive).read_bytes()))]
-        packages.append(item)
-        relations.append(relation(app, "STATIC_LINK", identifier))
+    musl = pkg("SPDXRef-libc", "musl-dev", MUSL_VERSION, MUSL_URL, "MIT")
+    musl["packageFileName"] = MUSL_APK
+    musl["checksums"] = [checksum("SHA256", MUSL_APK_SHA256)]
+    musl["sourceInfo"] = f"Alpine aarch64 static libc.a (SHA256 {libc_hash}) and musl startup objects"
+    musl["externalRefs"] = [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                             "referenceLocator": f"pkg:apk/alpine/musl-dev@{MUSL_VERSION}"
+                                                 f"?arch=aarch64&distro=alpine-{ALPINE_BRANCH}&upstream=musl"}]
+    add_cpe(musl, "musl-libc", "musl", upstream_version=MUSL_VERSION.split("-r")[0])
+    packages.append(musl)
+    relations.append(relation(app, "STATIC_LINK", musl["SPDXID"]))
+    payload[f"{LICENSES}/musl/COPYRIGHT"] = ((ROOT / "licenses/musl-COPYRIGHT").read_bytes(), 0o644)
+
+    unwind = pkg("SPDXRef-libunwind", "LLVM libunwind", None, std["downloadLocation"])
+    unwind["packageFileName"] = "libunwind.a"
+    unwind["sourceInfo"] = f"libunwind.a from the Rust {rust_version} {TARGET} standard library distribution"
+    unwind["checksums"] = [checksum("SHA256", sha((sysroot / TARGET_LIB / "self-contained/libunwind.a").read_bytes()))]
+    packages.append(unwind)
+    relations.append(relation(app, "STATIC_LINK", unwind["SPDXID"]))
     info = {"schema_version": 2, "version": args.version, "source_revision": revision, "target": TARGET,
             "rustc": rust, "cargo_lock_sha256": sha(lock), "binary_sha256": sha(payload[exe][0])}
     payload["build-info.json"] = (json_bytes(info), 0o644)

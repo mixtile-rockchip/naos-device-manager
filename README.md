@@ -36,13 +36,12 @@ On an x86-64 Linux host with the AArch64 GNU cross compiler and binutils install
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc \
 AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
-cargo build --locked --release --target aarch64-unknown-linux-musl
+python3 tools/release.py local
 ```
 
-The static binary is `target/aarch64-unknown-linux-musl/release/naos-core`.
+The script verifies and statically links the pinned Alpine musl package. Use `--musl-apk PATH` to supply a local copy. The executable is `target/aarch64-unknown-linux-musl/release/naos-core`. The archive and SBOM are in `target/dist/`.
 
 ## Releases
 
