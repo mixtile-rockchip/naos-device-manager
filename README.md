@@ -4,6 +4,8 @@
 
 NAOS device management service and command-line interface for Linux. This branch contains the Rust implementation of `naos-core`.
 
+For API calls, response examples and error codes, see the [HTTP API reference](doc/api.md).
+
 ## Features
 
 - Local CLI, Unix socket API, and optional HTTP API.

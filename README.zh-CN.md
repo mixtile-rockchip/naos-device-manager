@@ -4,6 +4,8 @@
 
 NAOS 设备管理服务与命令行工具。本分支提供 `naos-core` 的 Rust 实现。
 
+各接口的调用方式、返回示例和错误码见 [HTTP API 参考](doc/api.zh-CN.md)。
+
 ## 功能
 
 - 本地 CLI、Unix socket API 和可选 HTTP API。
