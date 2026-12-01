@@ -100,18 +100,20 @@ A successful start returns `200` and `{"status":"ok","id":"app1","action":"start
 
 ## mDNS service announcements
 
-Use `PUT /v1/mdns/services/{id}` to create or update an Avahi service declaration. Supply `name` (1–63 UTF-8 bytes), `type` (`_service._tcp` or `_service._udp`) and `port` (1–65535). Optional `txt` maps strings to strings. Core fills `host` with the device’s `.local` hostname. If supplied, `host` must match that name. The service ID follows the same character rules as a container ID and is at most 64 characters long.
+Use `PUT /v1/mdns/services/{id}` to create or update an Avahi service declaration. Supply `name` (1–63 UTF-8 bytes), `type` (`_service._tcp` or `_service._udp`) and `port` (1–65535). Optional `txt` maps strings to strings. The service ID follows the same character rules as a container ID and is at most 64 characters long.
+
+Set `host` to the hostname clients should connect to. A short name such as `camera` becomes `camera.local`. A fully qualified name such as `camera.lab.example` is preserved, with any final dot removed. Choose a name that resolves to the service address. To use the device’s current `.local` hostname, omit `host` or send `"host":""`. This also resets a previously customized target when updating the same service ID.
 
 ```sh
 curl -sS -X PUT "$api/v1/mdns/services/web" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"Device web interface","type":"_http._tcp","port":8080,"txt":{"path":"/"}}'
+  -d '{"name":"Device web interface","type":"_http._tcp","port":8080,"host":"camera","txt":{"path":"/"}}'
 ```
 
 HTTP `200` returns the saved declaration. `configured` means Core has saved the configuration for Avahi to publish.
 
 ```json
-{"id":"web","name":"Device web interface","type":"_http._tcp","port":8080,"host":"naos.local","txt":{"path":"/"},"state":"configured"}
+{"id":"web","name":"Device web interface","type":"_http._tcp","port":8080,"host":"camera.local","txt":{"path":"/"},"state":"configured"}
 ```
 
 | Request | Response |

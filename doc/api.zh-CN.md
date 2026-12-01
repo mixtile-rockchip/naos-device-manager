@@ -100,18 +100,20 @@ curl -sS -X POST "$api/v1/containers/app1/start"
 
 ## mDNS 服务发布
 
-`PUT /v1/mdns/services/{id}` 创建或更新 Avahi 服务声明。必填字段为 `name`（1–63 个 UTF-8 字节）、`type`（`_service._tcp` 或 `_service._udp`）和 `port`（1–65535）。可选的 `txt` 是字符串键值对。Core 会用设备的 `.local` 主机名填写 `host`，显式指定时需与该名称一致。服务 ID 以 ASCII 字母或数字开头，最长 64 个字符，其余字符可使用 ASCII 字母、数字、点、下划线或连字符。
+`PUT /v1/mdns/services/{id}` 创建或更新 Avahi 服务声明。必填字段为 `name`（1–63 个 UTF-8 字节）、`type`（`_service._tcp` 或 `_service._udp`）和 `port`（1–65535）。可选的 `txt` 是字符串键值对。服务 ID 以 ASCII 字母或数字开头，最长 64 个字符，其余字符可使用 ASCII 字母、数字、点、下划线或连字符。
+
+`host` 指定客户端连接服务时使用的主机名。短名称 `camera` 会发布为 `camera.local`。完整域名如 `camera.lab.example` 会保留，末尾可选的点会去掉。自定义名称应能解析到提供服务的地址。省略 `host` 或传入 `"host":""` 时，Core 使用设备当前的 `.local` 主机名。更新同一个服务 ID 时，也可以用这种方式恢复默认值。
 
 ```sh
 curl -sS -X PUT "$api/v1/mdns/services/web" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"Device web interface","type":"_http._tcp","port":8080,"txt":{"path":"/"}}'
+  -d '{"name":"Device web interface","type":"_http._tcp","port":8080,"host":"camera","txt":{"path":"/"}}'
 ```
 
 HTTP `200` 返回已保存的服务声明。`configured` 表示 Core 已保存配置，局域网发布由 Avahi 完成。
 
 ```json
-{"id":"web","name":"Device web interface","type":"_http._tcp","port":8080,"host":"naos.local","txt":{"path":"/"},"state":"configured"}
+{"id":"web","name":"Device web interface","type":"_http._tcp","port":8080,"host":"camera.local","txt":{"path":"/"},"state":"configured"}
 ```
 
 | 调用 | 返回 |

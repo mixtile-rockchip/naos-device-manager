@@ -107,27 +107,19 @@ impl Manager {
         validate(id, &mut service)?;
         let _access = self.access.lock().expect("Avahi service store poisoned");
         self.ready()?;
-        let host = canonical_host(&(self.hostname)().map_err(unavailable)?)?;
-        if !service.host.is_empty()
-            && !service
-                .host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(&host)
-        {
-            return Err(Error::Invalid("host must be the device hostname"));
+        let use_device_host = service.host.is_empty();
+        if use_device_host {
+            service.host = self.device_host()?;
         }
-        service.host = host;
         let path = self.path(id);
         let old = match fs::symlink_metadata(&path) {
             Ok(info) => {
                 let mut stored = read(&path, id)?.service;
-                if stored.host.is_empty()
-                    || stored
-                        .host
-                        .trim_end_matches('.')
-                        .eq_ignore_ascii_case(&service.host)
-                {
+                if use_device_host && stored.host.is_empty() {
                     stored.host.clone_from(&service.host);
+                }
+                if stored.host.eq_ignore_ascii_case(&service.host) {
+                    service.host.clone_from(&stored.host);
                 }
                 if stored == service {
                     return Ok(registration(id, service));
@@ -194,7 +186,13 @@ impl Manager {
         self.ready()?;
         self.managed_files()?
             .iter()
-            .map(|id| read(&self.path(id), id))
+            .map(|id| {
+                let mut entry = read(&self.path(id), id)?;
+                if entry.service.host.is_empty() {
+                    entry.service.host = self.device_host()?;
+                }
+                Ok(entry)
+            })
             .collect()
     }
 
@@ -216,6 +214,20 @@ impl Manager {
 
     fn path(&self, id: &str) -> PathBuf {
         self.directory.join(format!("{PREFIX}{id}{SUFFIX}"))
+    }
+
+    fn device_host(&self) -> Result<String, Error> {
+        let hostname = (self.hostname)().map_err(unavailable)?;
+        let host = hostname.strip_suffix('.').unwrap_or(&hostname);
+        let qualified = if host.to_ascii_lowercase().ends_with(".local") {
+            host.to_owned()
+        } else {
+            format!("{host}.local")
+        };
+        if !valid_host(&qualified) {
+            return Err(unavailable("invalid system hostname"));
+        }
+        Ok(qualified)
     }
 
     fn managed_files(&self) -> Result<Vec<String>, Error> {
@@ -329,6 +341,18 @@ fn validate(id: &str, service: &mut Service) -> Result<(), Error> {
     {
         return Err(Error::Invalid("invalid service type or port"));
     }
+    if !service.host.is_empty() {
+        let host = service.host.strip_suffix('.').unwrap_or(&service.host);
+        let qualified = if host.contains('.') {
+            host.to_owned()
+        } else {
+            format!("{host}.local")
+        };
+        if !valid_host(&qualified) {
+            return Err(Error::Invalid("invalid host name"));
+        }
+        service.host = qualified;
+    }
     if service.txt.len() > 32 {
         return Err(Error::Invalid("at most 32 TXT fields are allowed"));
     }
@@ -364,17 +388,8 @@ fn valid_label(label: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn canonical_host(host: &str) -> Result<String, Error> {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    let qualified = if host.to_ascii_lowercase().ends_with(".local") {
-        host.to_owned()
-    } else {
-        format!("{host}.local")
-    };
-    if qualified.len() > 253 || !qualified.split('.').all(|label| valid_label(label, 63)) {
-        return Err(unavailable("invalid system hostname"));
-    }
-    Ok(qualified)
+fn valid_host(host: &str) -> bool {
+    host.len() <= 253 && host.split('.').all(|label| valid_label(label, 63))
 }
 
 #[cfg(test)]
@@ -413,8 +428,12 @@ mod tests {
         assert_eq!(manager.list().unwrap()[0].service, put.service);
         let path = manager.path("demo");
         let mtime = fs::metadata(&path).unwrap().modified().unwrap();
-        manager.put("demo", service.clone()).unwrap();
+        service.host = "naos.local.".into();
+        let repeated = manager.put("demo", service.clone()).unwrap();
+        assert_eq!(repeated.service, put.service);
+        assert_eq!(manager.list().unwrap()[0].service, repeated.service);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        service.host.clear();
         service.port += 1;
         manager.put("demo", service).unwrap();
         assert!(seconds(fs::metadata(path).unwrap().modified().unwrap()) > seconds(mtime));
@@ -424,14 +443,65 @@ mod tests {
     }
 
     #[test]
-    fn rejects_alias_txt_collision_and_symlink() {
+    fn custom_targets_round_trip_and_can_be_reset_to_the_device() {
         let (_temp, manager, mut service) = rig();
+        for (host, expected) in [
+            ("camera", "camera.local"),
+            ("other.local.", "other.local"),
+            ("gateway.example.net", "gateway.example.net"),
+            ("", "NAOS.local"),
+        ] {
+            service.host = host.into();
+            let saved = manager.put("demo", service.clone()).unwrap();
+            assert_eq!(saved.service.host, expected);
+            assert_eq!(manager.list().unwrap()[0].service, saved.service);
+            let xml = fs::read_to_string(manager.path("demo")).unwrap();
+            assert!(xml.contains(&format!("<host-name>{expected}</host-name>")));
+        }
+    }
+
+    #[test]
+    fn a_legacy_service_with_an_implicit_host_can_be_retargeted() {
+        let (_temp, mut manager, _) = rig();
+        let xml = "<service-group><name>Camera</name>\
+                   <service><type>_http._tcp</type><port>80</port></service></service-group>";
+        fs::write(manager.path("demo"), xml).unwrap();
+        let mut service = manager.list().unwrap().remove(0).service;
+        assert_eq!(service.host, "NAOS.local");
+        manager.hostname = || Err(io::Error::other("hostname unavailable"));
         service.host = "other.local".into();
-        assert!(matches!(
-            manager.put("demo", service.clone()),
-            Err(Error::Invalid(_))
-        ));
-        service.host.clear();
+        let saved = manager.put("demo", service).unwrap();
+        assert_eq!(manager.list().unwrap()[0].service, saved.service);
+        assert_eq!(saved.service.host, "other.local");
+    }
+
+    #[test]
+    fn invalid_hosts_leave_the_registration_unchanged() {
+        let (_temp, manager, mut service) = rig();
+        manager.put("demo", service.clone()).unwrap();
+        let overlong = "a".repeat(64);
+        let overlong_domain = format!("{0}.{0}.{0}.{0}", "a".repeat(63));
+        for host in [
+            "bad name",
+            "-bad.local",
+            "a..local",
+            "http://cam",
+            ".",
+            &overlong,
+            &overlong_domain,
+        ] {
+            service.host = host.into();
+            assert!(
+                matches!(manager.put("demo", service.clone()), Err(Error::Invalid(_))),
+                "{host}"
+            );
+        }
+        assert_eq!(manager.list().unwrap()[0].service.host, "NAOS.local");
+    }
+
+    #[test]
+    fn rejects_txt_collision_and_symlink() {
+        let (_temp, manager, mut service) = rig();
         service.txt.insert("PATH".into(), "duplicate".into());
         assert!(matches!(
             manager.put("demo", service.clone()),
