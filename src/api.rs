@@ -40,7 +40,7 @@ pub trait Backend: Send + Sync + 'static {
     fn container_change(&self, id: &str, action: &str) -> Result<(), container::Error>;
     fn tasks(&self) -> update::Result<Vec<update::Task>>;
     fn task(&self, id: &str) -> update::Result<update::Task>;
-    fn install(&self, path: &str, id: &str) -> update::Result<update::Task>;
+    fn install(&self, path: &str, id: &str, reboot: bool) -> update::Result<update::Task>;
     fn update_status(&self) -> update::Result<update::Status>;
     fn update_busy(&self) -> update::Result<bool>;
     fn hawkbit(&self) -> Value;
@@ -300,6 +300,12 @@ struct Install {
     path: String,
     #[serde(default)]
     request_id: String,
+    #[serde(default = "default_reboot")]
+    reboot: bool,
+}
+
+fn default_reboot() -> bool {
+    true
 }
 
 fn accepted_task(task: &update::Task) -> Response {
@@ -350,10 +356,11 @@ async fn install(State(api): State<Api>, request: Request) -> Response {
         if actions.restarting.is_some() {
             return reboot_pending();
         }
-        match api
-            .backend
-            .install(path.to_str().expect("path is UTF-8"), &request.request_id)
-        {
+        match api.backend.install(
+            path.to_str().expect("path is UTF-8"),
+            &request.request_id,
+            request.reboot,
+        ) {
             Ok(task) => accepted_task(&task),
             Err(error) => update_failure(error),
         }
@@ -540,9 +547,11 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
 
+    #[derive(Default)]
     struct Mock {
         bad_version: bool,
         uncertain_recovery: bool,
+        installs: Mutex<Vec<(update::Task, bool)>>,
     }
 
     impl Backend for Mock {
@@ -563,13 +572,29 @@ mod tests {
             Ok(())
         }
         fn tasks(&self) -> update::Result<Vec<update::Task>> {
-            Ok(vec![])
+            Ok(self
+                .installs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(task, _)| task.clone())
+                .collect())
         }
         fn task(&self, _: &str) -> update::Result<update::Task> {
             Err(update::Error::NotFound)
         }
-        fn install(&self, _: &str, _: &str) -> update::Result<update::Task> {
-            panic!("not expected")
+        fn install(&self, path: &str, id: &str, reboot: bool) -> update::Result<update::Task> {
+            let mut installs = self.installs.lock().unwrap();
+            let task = update::Task {
+                id: format!("task-{}", installs.len()),
+                source: "local".into(),
+                path: path.into(),
+                request_id: id.into(),
+                state: "installing".into(),
+                ..Default::default()
+            };
+            installs.push((task.clone(), reboot));
+            Ok(task)
         }
         fn update_status(&self) -> update::Result<update::Status> {
             panic!("not expected")
@@ -608,10 +633,7 @@ mod tests {
     }
 
     fn fake() -> Arc<Mock> {
-        Arc::new(Mock {
-            bad_version: false,
-            uncertain_recovery: false,
-        })
+        Arc::new(Mock::default())
     }
 
     async fn call(
@@ -659,7 +681,7 @@ mod tests {
         let missing = router(
             Arc::new(Mock {
                 bad_version: true,
-                uncertain_recovery: false,
+                ..Default::default()
             }),
             Gate::new(),
         );
@@ -707,6 +729,14 @@ mod tests {
             (r#"{"path":"relative"}"#.to_owned(), "INVALID_PATH"),
             (r#"{"path":"/tmp"}"#.to_owned(), "INVALID_PATH"),
             (
+                r#"{"path":"/tmp","reboot":null}"#.to_owned(),
+                "INVALID_REQUEST",
+            ),
+            (
+                r#"{"path":"/tmp","reboot":"false"}"#.to_owned(),
+                "INVALID_REQUEST",
+            ),
+            (
                 format!(r#"{{"path":"{}"}}"#, "a".repeat(MAX_JSON_BYTES)),
                 "INVALID_REQUEST",
             ),
@@ -718,12 +748,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_forwards_reboot_preference_once_per_request_id() {
+        let backend = fake();
+        let api = router(backend.clone(), Gate::new());
+        for (id, reboot) in [
+            ("default", None),
+            ("auto", Some(true)),
+            ("manual", Some(false)),
+        ] {
+            let bundle = tempfile::NamedTempFile::new().unwrap();
+            let mut body = json!({"path": bundle.path(), "request_id": id});
+            if let Some(value) = reboot {
+                body["reboot"] = json!(value);
+            }
+            let (status, accepted) =
+                call(api.clone(), "POST", "/v1/update", &body.to_string(), false).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+
+            bundle.close().unwrap();
+            body["reboot"] = json!(!reboot.unwrap_or(true));
+            let (status, replay) =
+                call(api.clone(), "POST", "/v1/update", &body.to_string(), false).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(replay, accepted);
+        }
+        let installs = backend.installs.lock().unwrap();
+        let flags: Vec<_> = installs.iter().map(|(_, reboot)| *reboot).collect();
+        assert_eq!(flags, [true, true, false]);
+    }
+
+    #[tokio::test]
     async fn uncertain_recovery_latches_operation_gate() {
         let gate = Gate::new();
         let api = router(
             Arc::new(Mock {
-                bad_version: false,
                 uncertain_recovery: true,
+                ..Default::default()
             }),
             gate.clone(),
         );

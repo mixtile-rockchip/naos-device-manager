@@ -1,4 +1,5 @@
 use super::{Error, Result, Task, valid_id, valid_state};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -51,32 +52,9 @@ impl Store {
     }
 
     pub(super) fn read(&self, name: &str, max: usize) -> Result<Option<Vec<Task>>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path.join(name))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(Error::persistence(error)),
+        let Some(journal) = self.read_json::<Journal>(name)? else {
+            return Ok(None);
         };
-        let metadata = file.metadata().map_err(Error::persistence)?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o777 != 0o600
-            || metadata.len() > MAX_JOURNAL
-        {
-            return Err(Error::Persistence(
-                "update journal must be bounded regular mode 0600".into(),
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_JOURNAL + 1)
-            .read_to_end(&mut bytes)
-            .map_err(Error::persistence)?;
-        if bytes.len() as u64 > MAX_JOURNAL {
-            return Err(Error::Persistence("update journal exceeds bound".into()));
-        }
-        let journal: Journal = serde_json::from_slice(&bytes).map_err(Error::persistence)?;
         let tasks = journal.tasks.unwrap_or_default();
         if journal.format != 1 || tasks.len() > max {
             return Err(Error::Persistence("invalid update journal format".into()));
@@ -102,6 +80,37 @@ impl Store {
         Ok(Some(tasks))
     }
 
+    pub(super) fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path.join(name))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::persistence(error)),
+        };
+        let metadata = file.metadata().map_err(Error::persistence)?;
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o777 != 0o600
+            || metadata.len() > MAX_JOURNAL
+        {
+            return Err(Error::Persistence(
+                "update journal must be bounded regular mode 0600".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_JOURNAL + 1)
+            .read_to_end(&mut bytes)
+            .map_err(Error::persistence)?;
+        if bytes.len() as u64 > MAX_JOURNAL {
+            return Err(Error::Persistence("update journal exceeds bound".into()));
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(Error::persistence)
+    }
+
     pub(super) fn save(&self, name: &str, tasks: &[Task], max: usize) -> Result<()> {
         if tasks.len() > max {
             return Err(Error::Persistence(
@@ -113,8 +122,11 @@ impl Store {
             format: u32,
             tasks: &'a [Task],
         }
-        let mut bytes = serde_json::to_vec_pretty(&WriteJournal { format: 1, tasks })
-            .map_err(Error::persistence)?;
+        self.save_json(name, &WriteJournal { format: 1, tasks })
+    }
+
+    pub(super) fn save_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(value).map_err(Error::persistence)?;
         bytes.push(b'\n');
         if bytes.len() as u64 > MAX_JOURNAL {
             return Err(Error::Persistence("update journal exceeds bound".into()));

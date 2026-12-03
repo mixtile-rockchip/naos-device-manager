@@ -50,12 +50,12 @@ curl -sS "$api/v1/system"
 
 ### 提交本地 RAUC 升级包
 
-`POST /v1/update` 接收设备上已有的 `.raucb` 普通文件的绝对路径。先把升级包复制到设备的持久目录，例如 `/userdata/update.raucb`，再提交请求。
+`POST /v1/update` 接收设备上已有的 `.raucb` 普通文件的绝对路径。先把升级包复制到设备的持久目录，例如 `/userdata/update.raucb`，再提交请求。要立即安装、稍后重启，可将 `reboot` 设为 `false`。
 
 ```sh
 curl -sS -i -X POST "$api/v1/update" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/userdata/update.raucb","request_id":"release-0.0.7"}'
+  -d '{"path":"/userdata/update.raucb","request_id":"release-0.0.7","reboot":false}'
 ```
 
 HTTP `202` 表示请求已受理。保存返回的任务 ID，设备重启后仍可用它查询这次升级的结果。
@@ -67,18 +67,27 @@ HTTP `202` 表示请求已受理。保存返回的任务 ID，设备重启后仍
 | 字段 | 出现位置 | 含义 |
 | --- | --- | --- |
 | `path` | 请求必填，响应回传 | 设备上升级包的绝对路径。 |
-| `request_id` | 请求可选 | 调用方指定的重试标识，填写时为 1–128 个 ASCII 字母、数字或 `._:-` 字符。相同标识和路径会复用已保存的任务。 |
+| `reboot` | 请求可选 | JSON 布尔值，默认为 `true`，安装完成且通过检查后 Core 会自动请求重启。设为 `false` 时由调用方选择重启时间。 |
+| `request_id` | 请求可选 | 调用方指定的重试标识，填写时为 1–128 个 ASCII 字母、数字或 `._:-` 字符。使用相同标识和路径重试时会复用已保存的任务。即使重试时更改或省略 `reboot`，仍沿用首次提交的重启设置。 |
 | `task_id` | 响应 | Core 分配的任务 ID。查询任务时同一值位于 `id` 字段。 |
 | `status` | 响应 | 固定为 `"accepted"`，表示本次提交请求已受理。 |
 | `state` | 响应 | 任务当前所处阶段。按原 `request_id` 重试时，即使任务已经结束，接口仍返回 HTTP `202` 和原任务的当前 `state`。 |
 
 相同 `request_id` 用于其他路径会返回 `409 REQUEST_CONFLICT`。文件不存在时返回 `404 INVALID_PATH`。相对路径、目录或末级为符号链接的路径返回 `400 INVALID_PATH`。已有升级正在进行时可能返回 `409 UPDATE_BUSY`。
 
+RAUC 安装完成、任务进入 `installed_pending_reboot` 时，Core 就会删除本次提交的本地 `.raucb` 文件，`reboot` 为 `true` 或 `false` 时均如此。升级包验签失败、清单校验失败或安装明确失败时，Core 也会删除升级包。安装进行中、RAUC 忙或暂时不可用、安装结果未知时，Core 会保留升级包。如果原路径已换成另一个文件，Core 会保留该文件。
+
 ### 查询进度和重启结果
 
 ```sh
 task_id=b4f33757-b32a-4440-8244-dba183b2da60
 curl -sS "$api/v1/update-tasks/$task_id"
+```
+
+如果提交时指定了 `"reboot":false`，安装完成后设备继续运行当前系统。等任务进入 `installed_pending_reboot` 后，可在准备切换到新系统时调用 `POST /v1/reboot` 手动重启。
+
+```sh
+curl -sS -i -X POST "$api/v1/reboot"
 ```
 
 | 调用 | HTTP `200` 返回内容 |
@@ -102,14 +111,16 @@ curl -sS "$api/v1/update-tasks/$task_id"
 
 #### 任务状态与安装结果
 
-**判断系统升级是否成功，请在设备重启后查询同一任务，查看 `state` 是否为 `boot_confirmed`。** `result` 单独记录 RAUC 安装阶段的完成码。
+**判断系统升级是否成功，请在设备重启后查询同一任务，比较 JSON 字符串 `state` 是否为 `"boot_confirmed"`。** `result` 的类型为整数或 `null`，记录 RAUC 安装阶段的完成码。
+
+设备上的 `/v1/*` 接口供应用或脚本调用。通过 hawkBit OTA 升级时，设备主动访问平台的 `/{tenant}/controller/v1/{device}`，平台不会回调设备上的接口。
 
 | 任务的 `state` | 含义 | 调用方如何处理 |
 | --- | --- | --- |
 | `submitted` | Core 已保存任务。 | 保留任务 ID，继续查询。 |
 | `installing` | 本地升级已进入安装阶段。 | 用 `progress` 显示安装进度。 |
 | `running_external` | 外部 OTA 更新程序正在处理任务。 | 继续查询同一任务。 |
-| `installed_pending_reboot` | 已安装到目标槽，等待启动确认。 | 满足自动重启条件后设备会重启。重新上线后按原 ID 查询。 |
+| `installed_pending_reboot` | 已安装到目标槽，Core 此时清理本次提交的本地升级包。系统升级仍需等待重启并确认启动结果。 | 设备重新上线后按原任务 ID 查询。 |
 | `boot_confirmed` | Core 已确认升级后的启动结果。 | 系统升级可标记为成功。 |
 | `failed` | 已确定任务失败，包括确认发生回退的情况。 | 查看任务的 `error`。 |
 | `unknown` | 现有记录不足以确认结果。 | 查看 `error` 和槽位记录，再决定如何处理。 |

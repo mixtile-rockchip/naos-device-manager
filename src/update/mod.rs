@@ -1,5 +1,6 @@
 mod dbus;
 mod evidence;
+mod local_bundle;
 mod model;
 mod process;
 mod store;
@@ -12,7 +13,9 @@ pub use model::*;
 use crate::operation::{Gate, Lease};
 use chrono::Utc;
 use evidence::{Bundle, Snapshot};
+use local_bundle::FileIdentity;
 use process::{Environment, System};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +29,8 @@ use store::{HISTORY, MAX_TASKS, PENDING, Store};
 pub enum Error {
     #[error("invalid update request: {0}")]
     Invalid(String),
+    #[error("{0}")]
+    InvalidBundle(String),
     #[error("RAUC is busy")]
     Busy,
     #[error("update task or bundle not found")]
@@ -51,6 +56,9 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+// Separate from the format-1 task journal, which must remain readable after rollback.
+const LOCAL_BUNDLES: &str = "local-bundles.json";
+const MANUAL_REBOOTS: &str = "manual-reboot-tasks.json";
 
 #[derive(Clone, Copy)]
 struct Deadline(Instant);
@@ -106,6 +114,8 @@ struct Observer {
 struct State {
     store: Store,
     history: Vec<Task>,
+    local_bundles: BTreeMap<String, FileIdentity>,
+    manual_reboots: Vec<String>,
     external: Option<Task>,
     last_empty: Option<Task>,
     gate: Gate,
@@ -143,9 +153,13 @@ impl Client {
     ) -> Result<Self> {
         let store = Store::open(dir)?;
         let history = store.read(HISTORY, MAX_TASKS)?.unwrap_or_default();
+        let local_bundles = store.read_json(LOCAL_BUNDLES)?.unwrap_or_default();
+        let manual_reboots = store.read_json(MANUAL_REBOOTS)?.unwrap_or_default();
         let mut state = State {
             store,
             history,
+            local_bundles,
+            manual_reboots,
             external: None,
             last_empty: None,
             gate,
@@ -170,6 +184,7 @@ impl Client {
             state.acquire("update-recovery")?;
             state.active = Some(id);
         }
+        state.clean_local_bundles();
         let state = Arc::new(Mutex::new(state));
         let observer = if start_observer {
             Some(Observer::spawn(Arc::clone(&state))?)
@@ -193,17 +208,32 @@ impl Client {
     }
 
     pub fn install_request(&self, path: &str, request_id: &str) -> Result<Task> {
-        self.install_until(path, request_id, Deadline::new())
+        self.install_request_with_reboot(path, request_id, true)
     }
 
-    fn install_until(&self, path: &str, request_id: &str, deadline: Deadline) -> Result<Task> {
+    pub fn install_request_with_reboot(
+        &self,
+        path: &str,
+        request_id: &str,
+        reboot: bool,
+    ) -> Result<Task> {
+        self.install_until(path, request_id, reboot, Deadline::new())
+    }
+
+    fn install_until(
+        &self,
+        path: &str,
+        request_id: &str,
+        reboot: bool,
+        deadline: Deadline,
+    ) -> Result<Task> {
         let path = validate_request(path, request_id)?;
         let mut state = self.lock_until(deadline)?;
         if let Some(task) = state.prior(request_id, &path, "local")? {
             return Ok(task);
         }
         state.acquire("local-update")?;
-        let result = state.install_local(&path, request_id, deadline);
+        let result = state.install_local(&path, request_id, reboot, deadline);
         if state.active.is_none() {
             state.release();
         } else {
@@ -359,6 +389,7 @@ impl Client {
         state.check_persistence()?;
         if state.active.is_some()
             || task.state != INSTALLED_PENDING_REBOOT
+            || state.manual_reboots.contains(&task.id)
             || task.boot_id != state.boot_id
             || task.result.is_some_and(|r| r != 0)
             || task.source == "hawkbit" && task.updater_exit != Some(0)
@@ -541,7 +572,13 @@ impl State {
         })
     }
 
-    fn install_local(&mut self, path: &str, request_id: &str, deadline: Deadline) -> Result<Task> {
+    fn install_local(
+        &mut self,
+        path: &str,
+        request_id: &str,
+        reboot: bool,
+        deadline: Deadline,
+    ) -> Result<Task> {
         match fs::symlink_metadata(path) {
             Ok(file) if !file.is_file() => {
                 return Err(Error::Invalid("update bundle is not a regular file".into()));
@@ -551,7 +588,24 @@ impl State {
             _ => {}
         }
         let mut task = self.prepare("local", path, request_id, "", "", deadline)?;
-        let bundle = evidence::validate_bundle(self.backend.inspect(path, deadline)?)?;
+        let identity = FileIdentity::capture(Path::new(path)).map_err(Error::unavailable)?;
+        let inspection = self
+            .backend
+            .inspect(path, deadline)
+            .and_then(evidence::validate_bundle);
+        let bundle = match inspection {
+            Err(error @ Error::InvalidBundle(_)) => {
+                if let Some(file) = identity
+                    && !self.bundle_in_use(path, &file)
+                {
+                    file.remove_if_same(Path::new(path)).map_err(|cleanup| {
+                        Error::Persistence(format!("{error}; removing rejected bundle: {cleanup}"))
+                    })?;
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
         task.version = bundle.version;
         task.manifest_hash = bundle.hash;
         task.images = bundle.images;
@@ -574,6 +628,20 @@ impl State {
         }
         // The call is never retried after uncertain acceptance or restart.
         deadline.remaining()?;
+        if let Some(file) = identity {
+            let mut next = self.local_bundles.clone();
+            next.insert(task.id.clone(), file);
+            self.save_local_bundles(next)?;
+        }
+        if !reboot {
+            // Remember the opt-out before making the task visible or submitting to RAUC.
+            // Retain existing choices if persisting the new task subsequently fails.
+            let mut manual = self.manual_reboots.clone();
+            manual.retain(|id| self.history.iter().any(|record| record.id == *id));
+            manual.push(task.id.clone());
+            self.store.save_json(MANUAL_REBOOTS, &manual)?;
+            self.manual_reboots = manual;
+        }
         task = self.commit(task)?;
         self.active = Some(task.id.clone());
         self.last_progress = Instant::now();
@@ -590,6 +658,14 @@ impl State {
                 self.commit(task)
             }
             Err(InstallError::Rejected(error)) => {
+                // No installation took place on admission errors (e.g. Busy).
+                if !matches!(error, Error::InvalidBundle(_))
+                    && self.local_bundles.contains_key(&task.id)
+                {
+                    let mut next = self.local_bundles.clone();
+                    next.remove(&task.id);
+                    self.save_local_bundles(next)?;
+                }
                 task.state = FAILED.into();
                 task.error = error.to_string();
                 self.commit(task)?;
@@ -715,7 +791,58 @@ impl State {
         }
         self.set_persistence(self.store.save(HISTORY, &next, MAX_TASKS))?;
         self.history = next;
+        if installation_finished(&task) {
+            self.clean_local_bundles();
+        }
         Ok(task)
+    }
+
+    fn save_local_bundles(&mut self, next: BTreeMap<String, FileIdentity>) -> Result<()> {
+        self.store.save_json(LOCAL_BUNDLES, &next)?;
+        self.local_bundles = next;
+        Ok(())
+    }
+
+    fn bundle_in_use(&self, path: &str, file: &FileIdentity) -> bool {
+        self.history.iter().chain(self.external.iter()).any(|task| {
+            task.path == path
+                && !installation_finished(task)
+                && (self.active.as_deref() == Some(&task.id)
+                    || staging(task)
+                    || self.local_bundles.get(&task.id) == Some(file))
+        })
+    }
+
+    fn clean_local_bundles(&mut self) {
+        let mut finished = Vec::new();
+        for (id, file) in &self.local_bundles {
+            // An admission interrupted before its task was saved, or a task
+            // outside the retained history, cannot authorize deleting a path.
+            let Some(task) = self
+                .history
+                .iter()
+                .find(|task| task.id == *id && task.source == "local")
+            else {
+                finished.push(id.clone());
+                continue;
+            };
+            if !installation_finished(task) || self.bundle_in_use(&task.path, file) {
+                continue;
+            }
+            match file.remove_if_same(Path::new(&task.path)) {
+                Ok(()) => finished.push(id.clone()),
+                Err(error) => eprintln!("naos-core: cleaning update bundle for {id}: {error}"),
+            }
+        }
+        if !finished.is_empty() {
+            let mut next = self.local_bundles.clone();
+            for id in finished {
+                next.remove(&id);
+            }
+            if let Err(error) = self.save_local_bundles(next) {
+                eprintln!("naos-core: saving local bundle cleanup: {error}");
+            }
+        }
     }
 
     fn persist_external(&mut self, mut task: Task) -> Result<Task> {
@@ -777,6 +904,7 @@ impl State {
         if self.retry_persistence().is_err() {
             return;
         }
+        self.clean_local_bundles();
         if self.active.is_none()
             && !self
                 .history
@@ -830,7 +958,6 @@ impl State {
                 self.last_progress = Instant::now();
                 return self.commit(task).map(drop);
             }
-            let live = self.backend.snapshot(deadline)?;
             if status.result.is_some() {
                 task.result = status.result;
             }
@@ -846,8 +973,11 @@ impl State {
                 if !alive {
                     self.release();
                 }
+                // Persist the installer's explicit failure even if reading slots fails.
+                let live = self.backend.snapshot(deadline)?;
                 return self.settle_pending(&live);
             }
+            let live = self.backend.snapshot(deadline)?;
             if let Some(evidence) = evidence::installed_evidence(&task, &live) {
                 task.state = INSTALLED_PENDING_REBOOT.into();
                 if let Some((uboot, _)) = evidence::loader_pair(&evidence) {

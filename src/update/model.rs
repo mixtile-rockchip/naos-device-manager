@@ -185,10 +185,13 @@ pub(super) fn staging(t: &Task) -> bool {
     matches!(t.state.as_str(), RUNNING_EXTERNAL | SUBMITTED | INSTALLING)
 }
 
-pub(super) fn terminal(t: &Task) -> bool {
+pub(super) fn installation_finished(t: &Task) -> bool {
     matches!(
         t.state.as_str(),
         INSTALLED_PENDING_REBOOT | BOOT_CONFIRMED | FAILED
-    ) || resolved_boot_outcome(t)
-        || empty_check(t)
+    )
+}
+
+pub(super) fn terminal(t: &Task) -> bool {
+    installation_finished(t) || resolved_boot_outcome(t) || empty_check(t)
 }

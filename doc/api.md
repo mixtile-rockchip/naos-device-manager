@@ -56,12 +56,12 @@ curl -sS "$api/v1/system"
 
 ### Submit a local RAUC bundle
 
-`POST /v1/update` takes the absolute path of a regular `.raucb` file already on the device. Copy the bundle to the device before submitting the request. Use a persistent location such as `/userdata/update.raucb`.
+`POST /v1/update` takes the absolute path of a regular `.raucb` file already on the device. Copy the bundle to the device before submitting the request. Use a persistent location such as `/userdata/update.raucb`. To install now and reboot later, set `reboot` to `false`.
 
 ```sh
 curl -sS -i -X POST "$api/v1/update" \
   -H 'Content-Type: application/json' \
-  -d '{"path":"/userdata/update.raucb","request_id":"release-0.0.7"}'
+  -d '{"path":"/userdata/update.raucb","request_id":"release-0.0.7","reboot":false}'
 ```
 
 HTTP `202` returns the task ID. Save it to follow the installation across a reboot.
@@ -73,18 +73,27 @@ HTTP `202` returns the task ID. Save it to follow the installation across a rebo
 | Field | Where it appears | Meaning |
 | --- | --- | --- |
 | `path` | Request and response | Required absolute path to the local bundle. The response identifies the file associated with the task. |
-| `request_id` | Optional request field | Caller-chosen retry key (1–128 ASCII letters, digits, periods, underscores, colons or hyphens). Reuse the key and path to retrieve the original task while its record is retained. |
+| `reboot` | Optional request field | JSON boolean. Defaults to `true`, which requests an automatic reboot after installation once Core's checks pass. With `false`, the caller chooses when to reboot. |
+| `request_id` | Optional request field | Caller-chosen retry key (1–128 ASCII letters, digits, periods, underscores, colons or hyphens). A retry with the same key and path retrieves the stored task and keeps its original reboot setting, even if the retry changes or omits `reboot`. |
 | `task_id` | Response | Core-generated task ID. The same value appears as `id` in the task detail and list endpoints. |
 | `status` | Response | `accepted` acknowledges submission. A retry of the same key and path still returns `202` and `accepted`, even if the task has already finished. |
 | `state` | Response | Current state of the new or existing task. The values are listed below. |
 
 Reusing the same request ID for a different path returns `409 REQUEST_CONFLICT`. A missing file returns `404 INVALID_PATH`. A relative path, a directory or a final path component that is a symlink returns `400 INVALID_PATH`. An update already in progress can return `409 UPDATE_BUSY`.
 
+When RAUC finishes installing the local bundle and the task reaches `installed_pending_reboot`, Core deletes the submitted `.raucb` for both `reboot` settings. Core also deletes the bundle if signature or manifest validation fails or installation definitively fails. It keeps the bundle while installation is in progress, when RAUC is busy or temporarily unavailable, or while the installation outcome is unknown. If another file replaces the submitted bundle at the same path, Core leaves the replacement in place.
+
 ### Follow progress and confirm the new boot
 
 ```sh
 task_id=b4f33757-b32a-4440-8244-dba183b2da60
 curl -sS "$api/v1/update-tasks/$task_id"
+```
+
+If you submitted `"reboot":false`, the device continues running the current system after installation. Once the task reaches `installed_pending_reboot`, call `POST /v1/reboot` when you are ready to switch to the installed system.
+
+```sh
+curl -sS -i -X POST "$api/v1/reboot"
 ```
 
 | Request | HTTP `200` response |
@@ -108,14 +117,16 @@ These fields from a single-task response show an installation in progress.
 
 #### Task state and installation result
 
-**To check whether a system upgrade succeeded, query the same task after reboot and look for `state: "boot_confirmed"`.** The `result` field records a separate event, the completion code that RAUC reported for installation.
+**To check whether a system upgrade succeeded, query the same task after reboot and compare the JSON string `state` to `"boot_confirmed"`.** `result` is an integer or `null` and records the RAUC installation completion code.
+
+Applications and scripts call the device's `/v1/*` endpoints. For hawkBit OTA, the device initiates requests to `/{tenant}/controller/v1/{device}` on the platform, which does not call back into the device API.
 
 | Task `state` | Meaning |
 | --- | --- |
 | `submitted` | Core recorded the request. RAUC acceptance may still be pending. |
 | `installing` | Core is tracking a local installation. Read `progress` for the latest step. |
 | `running_external` | Core is tracking a run of the external updater. |
-| `installed_pending_reboot` | Core found evidence of the installation. Once its checks pass, Core requests a reboot. Query the same task when the device returns. |
+| `installed_pending_reboot` | Installation in the target slot is complete and Core cleans up the submitted local bundle. The system upgrade awaits boot confirmation. Query the same task when the device returns. |
 | `boot_confirmed` | Core confirmed the expected boot outcome. For a system update, the new system is running and has passed its boot check. |
 | `failed` | Core recorded a failure, for example an installation error or a rollback. Read the task's `error` string. |
 | `unknown` | Core has insufficient evidence to establish the outcome. Read `error` for the reason. |

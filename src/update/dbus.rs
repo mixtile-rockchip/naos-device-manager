@@ -23,6 +23,9 @@ const SERVICE: &str = "de.pengutronix.rauc";
 const INSTALLER: &str = "de.pengutronix.rauc.Installer";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const BUSY: &str = "Already processing a different method";
+// RAUC 1.15 wraps every InspectBundle refusal in GLib's G_IO_ERROR_FAILED_HANDLED.
+const RAUC_FAILED_HANDLED: &str =
+    "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code30";
 
 type Dict = HashMap<String, OwnedValue>;
 type Work = Box<dyn FnOnce(&mut Native, &Runtime) + Send>;
@@ -325,7 +328,7 @@ impl Native {
             peer.installer.call("InspectBundle", &(path, Dict::new())),
         )
         .await?
-        .map_err(|error| Error::Unavailable(format!("RAUC verify bundle: {error}")))?;
+        .map_err(|error| inspect_error(error, path))?;
         decode_bundle(values)
     }
 
@@ -379,6 +382,54 @@ impl Native {
             Ok(Err(error)) => Err(InstallError::Uncertain(Error::unavailable(error))),
         }
     }
+}
+
+fn inspect_error(error: zbus::Error, path: &str) -> Error {
+    let detail = format!("RAUC verify bundle: {error}");
+    let message = match &error {
+        zbus::Error::MethodError(name, Some(message), _)
+            if name.as_str() == RAUC_FAILED_HANDLED =>
+        {
+            message
+        }
+        _ => return Error::Unavailable(detail),
+    };
+    if message.eq_ignore_ascii_case(BUSY) {
+        return Error::Busy;
+    }
+    // This same reply also wraps I/O, keyring, and service configuration errors.
+    // Only a rejection of the package contents permits deleting the upload.
+    let truncated_trailer = message
+        .starts_with("Invalid bundle format: Failed to seek to end of bundle: ")
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 8);
+    if truncated_trailer
+        || [
+            "Invalid bundle format: Signature size ",
+            "Invalid bundle format: Signature data is no valid CMS",
+            "signature verification failed:",
+            "Failed to verify X509 cert:",
+            "Unsupported number of signers:",
+            "No signature CN matching allowed-signer-cns found",
+            "failed to parse signature",
+            "missing manifest in inline signature",
+            "bundle payload is corrupted",
+            "Bundle format '",
+            "Failed to check manifest: ",
+            "Failed to load manifest: No data available",
+            "Failed to load manifest: Key file ",
+            "Failed to load manifest: Invalid ",
+            "Failed to load manifest: Missing ",
+            "Failed to load manifest: Cannot parse [",
+            "Failed to load manifest: invalid metadata ",
+            "Failed to load manifest: install hook type ",
+            "Failed to load manifest: Setting 'args' ",
+        ]
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+    {
+        return Error::InvalidBundle(detail);
+    }
+    Error::Unavailable(detail)
 }
 
 fn not_connected() -> Error {
@@ -506,7 +557,9 @@ fn decode_bundle(mut values: Dict) -> Result<Bundle> {
                 .insert(class.to_owned(), digest.to_owned())
                 .is_some()
         {
-            return Err(Error::Unavailable("ambiguous RAUC manifest images".into()));
+            return Err(Error::InvalidBundle(
+                "ambiguous RAUC manifest images".into(),
+            ));
         }
     }
     Ok(bundle)
@@ -553,6 +606,65 @@ mod tests {
                 OwnedValue::try_from(Value::from(Vec::from(images))).unwrap(),
             ),
         ])
+    }
+
+    #[test]
+    fn inspect_distinguishes_bad_packages_from_busy_and_operational_failures() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = temp.path().to_str().unwrap();
+        let call = zbus::Message::method_call("/", "InspectBundle")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let refusal = |name: &str, reason: &str| {
+            let reply = zbus::Message::error(&call.header(), name)
+                .unwrap()
+                .build(&reason)
+                .unwrap();
+            inspect_error(reply.into(), path)
+        };
+        for reason in [
+            "Invalid bundle format: Signature size (200) exceeds bundle size",
+            "Invalid bundle format: Signature data is no valid CMS",
+            "signature verification failed: certificate verify error",
+            "Failed to load manifest: Cannot parse [image.boot]: Missing required 'filename'",
+        ] {
+            assert!(matches!(
+                refusal(RAUC_FAILED_HANDLED, reason),
+                Error::InvalidBundle(_)
+            ));
+        }
+        let seek_error = "Invalid bundle format: Failed to seek to end of bundle: Invalid argument";
+        assert!(matches!(
+            refusal(RAUC_FAILED_HANDLED, seek_error),
+            Error::InvalidBundle(_)
+        ));
+        temp.as_file().set_len(8).unwrap();
+        assert!(matches!(
+            refusal(RAUC_FAILED_HANDLED, seek_error),
+            Error::Unavailable(_)
+        ));
+        for reason in [
+            "No keyring file or directory provided",
+            "Invalid bundle format: Failed to open bundle for reading: Permission denied",
+            "Failed to load manifest: Failed to open file: Input/output error",
+        ] {
+            assert!(matches!(
+                refusal(RAUC_FAILED_HANDLED, reason),
+                Error::Unavailable(_)
+            ));
+        }
+        assert!(matches!(
+            refusal(RAUC_FAILED_HANDLED, "already processing a different method"),
+            Error::Busy
+        ));
+        assert!(matches!(
+            refusal(
+                "org.freedesktop.DBus.Error.NoReply",
+                "signature verification failed: timed out"
+            ),
+            Error::Unavailable(_)
+        ));
     }
 
     #[test]

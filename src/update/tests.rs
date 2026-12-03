@@ -9,12 +9,14 @@ enum Submission {
     Accept,
     LoseReply,
     Reject,
+    InvalidBundle,
 }
 
 struct RaucState {
     status: Status,
     live: Snapshot,
     bundle: Bundle,
+    inspect_error: Option<Error>,
     submissions: Vec<(String, String, String)>,
     submission: Submission,
     journal_path: PathBuf,
@@ -43,7 +45,11 @@ impl Backend for FakeRauc {
     }
 
     fn inspect(&mut self, _: &str, deadline: Deadline) -> Result<Bundle> {
-        Ok(self.observe_stage(deadline)?.bundle.clone())
+        let mut state = self.observe_stage(deadline)?;
+        match state.inspect_error.take() {
+            Some(error) => Err(error),
+            None => Ok(state.bundle.clone()),
+        }
     }
 
     fn install(
@@ -68,6 +74,9 @@ impl Backend for FakeRauc {
                 "connection lost".into(),
             ))),
             Submission::Reject => Err(InstallError::Rejected(Error::Busy)),
+            Submission::InvalidBundle => Err(InstallError::Rejected(Error::InvalidBundle(
+                "unsupported bundle".into(),
+            ))),
         }
     }
 
@@ -131,6 +140,7 @@ impl Fixture {
                 hash: "a".repeat(64),
                 images: system_images(),
             },
+            inspect_error: None,
             submissions: Vec::new(),
             submission: Submission::Accept,
             journal_path: directory.path().join(HISTORY),
@@ -289,9 +299,11 @@ fn expiry_after_cumulative_slow_stages_prevents_an_install() {
     assert!(timed_out(client.install_until(
         fixture.path(),
         "expired",
+        true,
         deadline
     )));
     assert!(fixture.rauc.0.lock().unwrap().submissions.is_empty());
+    assert!(fixture.bundle.exists());
     assert!(client.tasks().unwrap().is_empty());
     assert!(fixture.gate.active().is_none());
 }
@@ -307,7 +319,7 @@ fn expiry_while_waiting_for_admission_prevents_an_install() {
         let client = client.clone();
         thread::spawn(move || {
             let deadline = Deadline(Instant::now() + Duration::from_millis(35));
-            let _ = sender.send(client.install_until(&path, "blocked", deadline));
+            let _ = sender.send(client.install_until(&path, "blocked", true, deadline));
         })
     };
     let outcome = receiver.recv_timeout(Duration::from_secs(1));
@@ -409,6 +421,8 @@ fn validates_local_file_identifier_and_exact_signed_manifest_shape() {
         client.install_request(linked.to_str().unwrap(), ""),
         Err(Error::Invalid(_))
     ));
+    assert!(fixture.bundle.is_file());
+    assert!(linked.is_symlink());
     fixture
         .rauc
         .0
@@ -419,8 +433,9 @@ fn validates_local_file_identifier_and_exact_signed_manifest_shape() {
         .insert("other".into(), "d".repeat(64));
     assert!(matches!(
         client.install_request(fixture.path(), "invalid-images"),
-        Err(Error::Unavailable(_))
+        Err(Error::InvalidBundle(_))
     ));
+    assert!(!fixture.bundle.exists());
     assert!(client.tasks().unwrap().is_empty());
     assert!(fixture.rauc.0.lock().unwrap().submissions.is_empty());
     assert!(fixture.gate.active().is_none());
@@ -436,8 +451,45 @@ fn never_submits_when_the_task_cannot_be_saved() {
         Err(Error::Persistence(_))
     ));
     assert!(fixture.rauc.0.lock().unwrap().submissions.is_empty());
+    assert!(fixture.bundle.exists());
     assert!(fixture.gate.active().is_none());
     assert!(matches!(client.tasks(), Err(Error::Persistence(_))));
+}
+
+#[test]
+fn inspection_removes_an_invalid_bundle_but_retains_it_on_transport_failure() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    fixture.rauc.0.lock().unwrap().inspect_error = Some(Error::Unavailable("RAUC offline".into()));
+    assert!(matches!(
+        client.install_request(fixture.path(), "offline"),
+        Err(Error::Unavailable(_))
+    ));
+    assert!(fixture.bundle.is_file());
+    fixture.rauc.0.lock().unwrap().inspect_error =
+        Some(Error::InvalidBundle("invalid signature".into()));
+    assert!(matches!(
+        client.install_request(fixture.path(), "invalid-signature"),
+        Err(Error::InvalidBundle(_))
+    ));
+    assert!(!fixture.bundle.exists());
+    assert!(fixture.rauc.0.lock().unwrap().submissions.is_empty());
+}
+
+#[test]
+fn a_file_without_the_bundle_extension_survives_a_failed_request() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    let config = fixture.directory.path().join("device.ini");
+    fs::write(&config, b"configuration").unwrap();
+    fixture.rauc.0.lock().unwrap().inspect_error =
+        Some(Error::InvalidBundle("not a bundle".into()));
+    assert!(
+        client
+            .install_request(config.to_str().unwrap(), "unrelated")
+            .is_err()
+    );
+    assert_eq!(fs::read(config).unwrap(), b"configuration");
 }
 
 #[test]
@@ -452,13 +504,16 @@ fn lost_install_reply_retains_guard_and_recovers_using_signed_evidence() {
     let task = client.tasks().unwrap().remove(0);
     assert_eq!(task.state, SUBMITTED);
     assert!(task.error.contains("acceptance is uncertain"));
+    assert!(fixture.bundle.exists());
     assert!(client.busy().unwrap());
     drop(client);
     let restarted = fixture.open("boot-1");
     fixture.set_installed(&task, false);
+    fixture.rauc.0.lock().unwrap().status.result = None;
     reconcile(&restarted);
     let settled = restarted.task(&task.id).unwrap();
     assert_eq!(settled.state, INSTALLED_PENDING_REBOOT);
+    assert!(!fixture.bundle.exists());
     assert_eq!(fixture.rauc.0.lock().unwrap().submissions.len(), 1);
 }
 
@@ -474,6 +529,134 @@ fn definite_rejection_persists_failure_and_releases_gate() {
     let task = client.tasks().unwrap().remove(0);
     assert_eq!(task.state, FAILED);
     assert!(fixture.gate.active().is_none());
+    assert!(fixture.bundle.exists(), "a busy installer may be retried");
+    drop(client);
+    let _reopened = fixture.open("boot-1");
+    assert!(fixture.bundle.exists());
+}
+
+#[test]
+fn a_definitively_rejected_bundle_is_removed_before_the_error_returns() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    fixture.rauc.0.lock().unwrap().submission = Submission::InvalidBundle;
+    assert!(matches!(
+        client.install_request(fixture.path(), "rejected"),
+        Err(Error::InvalidBundle(_))
+    ));
+    assert_eq!(client.tasks().unwrap()[0].state, FAILED);
+    assert!(!fixture.bundle.exists());
+}
+
+#[test]
+fn reported_install_failure_removes_the_bundle_without_invalidating_retry_history() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    let task = client
+        .install_request(fixture.path(), "local-failure")
+        .unwrap();
+    fixture.rauc.0.lock().unwrap().status.result = Some(1);
+    reconcile(&client);
+    assert_eq!(client.task(&task.id).unwrap().state, FAILED);
+    assert!(!fixture.bundle.exists());
+    drop(client);
+
+    fs::write(&fixture.bundle, b"next release").unwrap();
+    let restarted = fixture.open("boot-1");
+    assert_eq!(
+        restarted
+            .install_request(fixture.path(), "local-failure")
+            .unwrap()
+            .id,
+        task.id
+    );
+    assert_eq!(fs::read(&fixture.bundle).unwrap(), b"next release");
+    assert_eq!(fixture.rauc.0.lock().unwrap().submissions.len(), 1);
+}
+
+#[test]
+fn idle_success_without_matching_slot_evidence_preserves_the_bundle() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    let task = client.install_request(fixture.path(), "completed").unwrap();
+    {
+        let mut rauc = fixture.rauc.0.lock().unwrap();
+        rauc.status.result = Some(0);
+        rauc.status.operation = "installing".into();
+    }
+    reconcile(&client);
+    assert!(fixture.bundle.exists());
+
+    fixture.rauc.0.lock().unwrap().status.operation = "idle".into();
+    reconcile(&client);
+    let outcome = client.task(&task.id).unwrap();
+    assert_eq!(outcome.state, UNKNOWN);
+    assert_eq!(outcome.result, Some(0));
+    assert!(fixture.bundle.exists());
+    assert!(client.prepare_auto_reboot("").unwrap().is_none());
+}
+
+#[test]
+fn losing_observation_of_an_accepted_install_preserves_the_bundle() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    let task = client.install_request(fixture.path(), "unknown").unwrap();
+    client.lock().unwrap().observation_unavailable();
+    assert_eq!(client.task(&task.id).unwrap().state, UNKNOWN);
+    assert!(fixture.bundle.exists());
+    drop(client);
+    let _restarted = fixture.open("boot-1");
+    assert!(fixture.bundle.exists());
+}
+
+#[test]
+fn an_unresolved_update_only_protects_its_own_bundle_at_a_reused_path() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    client.install_request(fixture.path(), "first").unwrap();
+    client.lock().unwrap().observation_unavailable();
+
+    for replacement in [false, true] {
+        if replacement {
+            let original = fixture.directory.path().join("original.raucb");
+            fs::rename(&fixture.bundle, original).unwrap();
+            fs::write(&fixture.bundle, b"another upload").unwrap();
+        }
+        fixture.rauc.0.lock().unwrap().inspect_error =
+            Some(Error::InvalidBundle("invalid signature".into()));
+        assert!(matches!(
+            client.install_request(fixture.path(), "invalid-signature"),
+            Err(Error::InvalidBundle(_))
+        ));
+        assert_eq!(fixture.bundle.exists(), !replacement);
+    }
+}
+
+#[test]
+fn terminal_task_preserves_a_replacement_at_the_submitted_path() {
+    for replacement_is_symlink in [false, true] {
+        let fixture = Fixture::new();
+        let client = fixture.open("boot-1");
+        let task = client.install_request(fixture.path(), "replaced").unwrap();
+        drop(client);
+        let original = fixture.directory.path().join("moved.raucb");
+        fs::rename(&fixture.bundle, &original).unwrap();
+        if replacement_is_symlink {
+            symlink(&original, &fixture.bundle).unwrap();
+        } else {
+            fs::write(&fixture.bundle, b"different release").unwrap();
+        }
+        fixture.rauc.0.lock().unwrap().status.result = Some(1);
+        let restarted = fixture.open("boot-1");
+        reconcile(&restarted);
+        assert_eq!(restarted.task(&task.id).unwrap().state, FAILED);
+        assert_eq!(fs::read(&original).unwrap(), b"fake bundle");
+        if replacement_is_symlink {
+            assert_eq!(fs::read_link(&fixture.bundle).unwrap(), original);
+        } else {
+            assert_eq!(fs::read(&fixture.bundle).unwrap(), b"different release");
+        }
+    }
 }
 
 #[test]
@@ -481,12 +664,19 @@ fn auto_reboot_requires_fresh_matching_evidence_a_clear_gate_and_no_updater() {
     let fixture = Fixture::new();
     let client = fixture.open("boot-1");
     let task = client.install_request(fixture.path(), "local").unwrap();
+    assert_eq!(
+        client
+            .install_request_with_reboot(fixture.path(), "local", false)
+            .unwrap(),
+        task
+    );
     fixture.set_installed(&task, false);
     reconcile(&client);
     assert_eq!(
         client.task(&task.id).unwrap().state,
         INSTALLED_PENDING_REBOOT
     );
+    assert!(!fixture.bundle.exists());
 
     let competitor = fixture.gate.try_acquire("recovery").unwrap();
     assert!(client.prepare_auto_reboot("").unwrap().is_none());
@@ -506,13 +696,32 @@ fn auto_reboot_requires_fresh_matching_evidence_a_clear_gate_and_no_updater() {
 }
 
 #[test]
-fn complete_install_is_confirmed_only_on_matching_new_boot_after_openrc() {
+fn deferred_reboot_survives_retries_and_restart_until_a_confirmed_manual_boot() {
     let fixture = Fixture::new();
     let client = fixture.open("boot-1");
-    let task = client.install_request(fixture.path(), "confirm").unwrap();
+    let task = client
+        .install_request_with_reboot(fixture.path(), "confirm", false)
+        .unwrap();
+    assert!(fixture.bundle.exists());
     fixture.set_installed(&task, false);
     reconcile(&client);
+    let pending = client.task(&task.id).unwrap();
+    assert_eq!(pending.state, INSTALLED_PENDING_REBOOT);
+    assert!(client.prepare_auto_reboot("").unwrap().is_none());
+    assert!(fixture.gate.active().is_none());
+    assert!(!fixture.bundle.exists());
     drop(client);
+
+    let restarted = fixture.open("boot-1");
+    assert_eq!(
+        restarted
+            .install_request_with_reboot(fixture.path(), "confirm", true)
+            .unwrap(),
+        pending
+    );
+    assert!(restarted.prepare_auto_reboot("").unwrap().is_none());
+    assert_eq!(fixture.rauc.0.lock().unwrap().submissions.len(), 1);
+    drop(restarted);
 
     {
         let mut rauc = fixture.rauc.0.lock().unwrap();
@@ -522,6 +731,7 @@ fn complete_install_is_confirmed_only_on_matching_new_boot_after_openrc() {
         rauc.live.slots[2].transaction.clear();
         rauc.live.slots[3].transaction.clear();
     }
+    fs::write(&fixture.bundle, b"next release").unwrap();
     let rebooted = fixture.open("boot-2");
     reconcile(&rebooted);
     assert_eq!(
@@ -538,6 +748,7 @@ fn complete_install_is_confirmed_only_on_matching_new_boot_after_openrc() {
     fixture.environment.lock().unwrap().running_version = "2.0.0".into();
     reconcile(&rebooted);
     assert_eq!(rebooted.task(&task.id).unwrap().state, BOOT_CONFIRMED);
+    assert_eq!(fs::read(&fixture.bundle).unwrap(), b"next release");
     assert!(rebooted.prepare_auto_reboot("").unwrap().is_none());
 }
 
@@ -561,6 +772,7 @@ fn failed_target_boot_is_attributed_as_rollback() {
     let failed = restarted.task(&task.id).unwrap();
     assert_eq!(failed.state, FAILED);
     assert_eq!(failed.error, BOOT_ROLLED_BACK);
+    assert!(!fixture.bundle.exists());
 }
 
 #[test]
@@ -600,6 +812,20 @@ fn empty_hawkbit_check_does_not_pollute_history() {
     assert!(client.tasks().unwrap().is_empty());
     assert!(!fixture.directory.path().join(PENDING).exists());
     assert!(fixture.gate.active().is_none());
+}
+
+#[test]
+fn failed_external_install_leaves_file_ownership_with_the_updater() {
+    let fixture = Fixture::new();
+    let client = fixture.open("boot-1");
+    let task = client
+        .begin_external(fixture.request("external-failure"))
+        .unwrap();
+    let failed = client
+        .end_external(&task.id, 1, Some("download failed"))
+        .unwrap();
+    assert_eq!(failed.state, FAILED);
+    assert!(fixture.bundle.is_file());
 }
 
 #[test]
@@ -751,6 +977,7 @@ fn restores_go_format_1_bootloader_evidence_and_confirms_after_new_boot() {
         "tasks": [{
             "id": "go-loader-update",
             "source": "local",
+            "path": fixture.path(),
             "state": "installed_pending_reboot",
             "created_at": "2026-11-17T03:09:26.100000001Z",
             "updated_at": "2026-11-17T03:10:01Z",
@@ -774,7 +1001,7 @@ fn restores_go_format_1_bootloader_evidence_and_confirms_after_new_boot() {
     let file = fixture.directory.path().join(HISTORY);
     fs::write(&file, serde_json::to_vec_pretty(&history).unwrap()).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    let client = fixture.open("boot-new");
+    let client = fixture.open("boot-old");
     let task = client.task("go-loader-update").unwrap();
     assert!(evidence::verified_loader_task(&task));
     assert_eq!(task.state, INSTALLED_PENDING_REBOOT);
@@ -793,9 +1020,19 @@ fn restores_go_format_1_bootloader_evidence_and_confirms_after_new_boot() {
             slot.transaction.clear();
         }
     }
+    assert_eq!(
+        client.prepare_auto_reboot("").unwrap().unwrap().0.id,
+        task.id
+    );
+    drop(client);
+    let client = fixture.open("boot-new");
     fixture.environment.lock().unwrap().confirmed = true;
     reconcile(&client);
     assert_eq!(client.task(&task.id).unwrap().state, BOOT_CONFIRMED);
+    assert!(
+        fixture.bundle.exists(),
+        "old journals cannot identify the original file"
+    );
 }
 
 #[test]

@@ -50,8 +50,8 @@ impl Backend for DeviceBackend {
         self.updates.task(id)
     }
 
-    fn install(&self, path: &str, id: &str) -> update::Result<update::Task> {
-        self.updates.install_request(path, id)
+    fn install(&self, path: &str, id: &str, reboot: bool) -> update::Result<update::Task> {
+        self.updates.install_request_with_reboot(path, id, reboot)
     }
 
     fn update_status(&self) -> update::Result<update::Status> {

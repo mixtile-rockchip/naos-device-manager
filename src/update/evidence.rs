@@ -41,7 +41,7 @@ pub(super) fn bootloader_task(task: &Task) -> bool {
 pub(super) fn validate_bundle(mut bundle: Bundle) -> Result<Bundle> {
     if !checksum(&bundle.hash) || (!system_images(&bundle.images) && !loader_images(&bundle.images))
     {
-        return Err(Error::Unavailable(
+        return Err(Error::InvalidBundle(
             "bundle requires a signed manifest with exactly rootfs and boot, or uboot and idb checksums".into(),
         ));
     }
