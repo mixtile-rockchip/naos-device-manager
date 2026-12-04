@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 futures-util = "0.3"
 hyper = { version = "1", features = ["http1", "server"] }

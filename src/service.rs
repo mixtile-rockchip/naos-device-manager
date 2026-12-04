@@ -227,7 +227,7 @@ async fn run_services(
     let (stop_background, background_shutdown) = watch::channel(false);
     let startup = tokio::spawn(start_container(config.clone(), background_shutdown.clone()));
     let reboot = tokio::spawn(auto_reboot(backend.updates.clone(), background_shutdown));
-    eprintln!(
+    println!(
         "naos-core: serving Unix socket {}; TCP HTTP listener: {}; startup confirmation remains naos-boot-confirm",
         config.socket,
         http.unwrap_or("disabled")
@@ -318,7 +318,7 @@ async fn start_container(config: Config, mut stop: watch::Receiver<bool>) {
         })
         .await
         {
-            Ok(Ok(path)) => eprintln!("naos-core: container started from {path}"),
+            Ok(Ok(path)) => println!("naos-core: container started from {path}"),
             Ok(Err(error)) if !*stop.borrow() => eprintln!("naos-core: container startup: {error}"),
             _ => {}
         }
@@ -345,7 +345,7 @@ async fn auto_reboot(updates: Arc<update::Client>, mut stop: watch::Receiver<boo
             Ok(Ok(Some((task, lease)))) => {
                 attempted = task.id.clone();
                 previous_error.clear();
-                eprintln!(
+                println!(
                     "naos-core: update task {} ({}, version {}) installed; rebooting into {}",
                     task.id, task.source, task.version, task.target_slot
                 );

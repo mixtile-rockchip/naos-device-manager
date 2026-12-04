@@ -4,7 +4,7 @@ use crate::mdns;
 use crate::operation::{Gate, Lease};
 use crate::update;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Extension, Path, Request, State};
+use axum::extract::{Extension, MatchedPath, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,10 +14,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_JSON_BYTES: usize = 4096;
 
@@ -92,6 +92,46 @@ pub fn router(backend: Arc<dyn Backend>, gate: Gate) -> Router {
         .route("/v1/mdns/services/{id}", put(mdns_put).delete(mdns_delete))
         .with_state(state)
         .layer(middleware::from_fn(local_control))
+        .layer(middleware::from_fn(access_log))
+}
+
+async fn access_log(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let route = req.extensions().get::<MatchedPath>().cloned();
+    let transport = match req.extensions().get::<Transport>() {
+        Some(Transport::Unix) => "unix",
+        Some(Transport::Tcp) => "tcp",
+        None => "unknown",
+    };
+    let response = next.run(req).await;
+    if response.status().is_success() && route.as_ref().is_some_and(|p| p.as_str() == "/healthz") {
+        return response;
+    }
+    let status = response.status().as_u16();
+    let duration_ms = start.elapsed().as_millis();
+    // OpenRC forwards stdout to syslog through a pipe. Keep pipe I/O off the HTTP runtime.
+    let _ = tokio::task::spawn_blocking(move || {
+        let method = match method {
+            Method::GET
+            | Method::HEAD
+            | Method::POST
+            | Method::PUT
+            | Method::PATCH
+            | Method::DELETE
+            | Method::OPTIONS
+            | Method::CONNECT
+            | Method::TRACE => method.as_str(),
+            _ => "OTHER",
+        };
+        let _ = writeln!(
+            io::stdout().lock(),
+            "api {method} {} status={status} duration_ms={duration_ms} transport={transport}",
+            route.as_ref().map_or("<unmatched>", MatchedPath::as_str),
+        );
+    })
+    .await;
+    response
 }
 
 async fn local_control(req: Request, next: Next) -> Response {
